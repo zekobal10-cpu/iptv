@@ -18,7 +18,6 @@ import com.example.iptvplayer.data.Channel
 import com.example.iptvplayer.data.Program
 import com.example.iptvplayer.data.Server
 import com.example.iptvplayer.data.Store
-import com.example.iptvplayer.data.channelKey
 import com.example.iptvplayer.data.fmtRange
 import com.example.iptvplayer.data.loadChannels
 import com.example.iptvplayer.data.loadEpg

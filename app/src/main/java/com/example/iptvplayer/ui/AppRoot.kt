@@ -15,9 +15,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.iptvplayer.data.Channel
+import com.example.iptvplayer.data.Program
 import com.example.iptvplayer.data.Server
 import com.example.iptvplayer.data.Store
+import com.example.iptvplayer.data.channelKey
+import com.example.iptvplayer.data.fmtRange
 import com.example.iptvplayer.data.loadChannels
+import com.example.iptvplayer.data.loadEpg
+import com.example.iptvplayer.data.nowProgram
 import kotlinx.coroutines.launch
 
 @Composable
@@ -26,17 +31,36 @@ fun AppRoot() {
     var servers by remember { mutableStateOf(Store.load(ctx)) }
     var current by remember { mutableStateOf<Server?>(null) }
     var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    var epg by remember { mutableStateOf<Map<String, List<Program>>>(emptyMap()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var playing by remember { mutableStateOf<Channel?>(null) }
+    var favKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var recents by remember { mutableStateOf<List<String>>(emptyList()) }
     val scope = rememberCoroutineScope()
+
+    fun keyFor(ch: Channel): String = Store.channelKey(current?.id ?: 0L, ch)
+
+    fun toggleFav(ch: Channel) {
+        Store.toggleFavorite(ctx, keyFor(ch))
+        favKeys = Store.getFavorites(ctx)
+    }
 
     fun openServer(s: Server) {
         current = s; loading = true; error = null
+        channels = emptyList(); epg = emptyMap()
         scope.launch {
             try {
-                channels = loadChannels(s)
+                val loaded = loadChannels(s)
+                channels = loaded.channels
                 if (channels.isEmpty()) error = "Keine Kanäle gefunden"
+                favKeys = Store.getFavorites(ctx)
+                recents = Store.getRecents(ctx)
+                loaded.epgUrl?.let { url ->
+                    scope.launch {
+                        try { epg = loadEpg(url) } catch (e: Exception) { /* EPG optional */ }
+                    }
+                }
             } catch (e: Exception) {
                 error = e.message ?: "Fehler beim Laden"
             }
@@ -46,11 +70,24 @@ fun AppRoot() {
 
     when {
         playing != null -> PlayerScreen(
-            channel = playing!!, channels = channels,
-            onChannel = { playing = it }, onClose = { playing = null })
+            channel = playing!!, channels = channels, epg = epg,
+            isFav = favKeys.contains(keyFor(playing!!)),
+            onToggleFav = { toggleFav(playing!!) },
+            onChannel = { playing = it },
+            onClose = { playing = null })
         current != null -> ChannelScreen(
-            server = current!!, channels = channels, loading = loading, error = error,
-            onBack = { current = null }, onPlay = { playing = it })
+            server = current!!, channels = channels, epg = epg,
+            favKeys = favKeys, recents = recents,
+            loading = loading, error = error,
+            onBack = { current = null },
+            onPlay = { ch ->
+                playing = ch
+                current?.let { s ->
+                    Store.addRecent(ctx, Store.channelKey(s.id, ch))
+                    recents = Store.getRecents(ctx)
+                }
+            },
+            onToggleFav = { ch -> toggleFav(ch) })
         else -> ServerScreen(
             servers = servers,
             onOpen = { openServer(it) },
@@ -148,21 +185,30 @@ fun AddServerDialog(onDismiss: () -> Unit, onSave: (Server) -> Unit) {
 fun ChannelScreen(
     server: Server,
     channels: List<Channel>,
+    epg: Map<String, List<Program>>,
+    favKeys: Set<String>,
+    recents: List<String>,
     loading: Boolean,
     error: String?,
     onBack: () -> Unit,
-    onPlay: (Channel) -> Unit
+    onPlay: (Channel) -> Unit,
+    onToggleFav: (Channel) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    var onlyFavs by remember { mutableStateOf(false) }
+    val keyOf: (Channel) -> String = { Store.channelKey(server.id, it) }
+
     val filtered = channels.filter { it.name.contains(query, ignoreCase = true) }
-    val groups = filtered.groupBy { it.group }.toSortedMap()
 
     Column(Modifier.fillMaxSize().background(Color(0xFF101216))) {
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("← Zurück", color = Color.White, modifier = Modifier.clickable { onBack() })
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(12.dp))
             Text(server.name, color = Color.White, fontSize = 22.sp,
                 modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            FilterChip(
+                selected = onlyFavs, onClick = { onlyFavs = !onlyFavs },
+                label = { Text("★ Favoriten") })
         }
         OutlinedTextField(query, { query = it }, label = { Text("Kanal suchen") },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
@@ -173,20 +219,76 @@ fun ChannelScreen(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(error, color = Color.White) }
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
-                groups.forEach { (group, list) ->
-                    item {
-                        Text(group, color = Color(0xFF7AB8FF), fontSize = 18.sp,
-                            modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+                if (onlyFavs) {
+                    val favs = filtered
+                        .filter { favKeys.contains(keyOf(it)) }
+                        .sortedBy { it.name.lowercase() }
+                    if (favs.isEmpty()) item {
+                        Text("Keine Favoriten – tippe bei einem Sender auf ☆",
+                            color = Color.Gray, modifier = Modifier.padding(top = 16.dp))
                     }
-                    items(list) { ch ->
-                        Text(ch.name, color = Color.White, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth()
-                                .clickable { onPlay(ch) }
-                                .padding(vertical = 10.dp, horizontal = 8.dp))
+                    items(favs) { ch ->
+                        ChannelRow(ch, favKeys.contains(keyOf(ch)), epg, onPlay, onToggleFav)
+                    }
+                } else {
+                    val recentChs = recents.mapNotNull { k ->
+                        channels.firstOrNull { keyOf(it) == k }
+                    }.filter { it.name.contains(query, ignoreCase = true) }
+                    if (recentChs.isNotEmpty()) {
+                        item { SectionTitle("Zuletzt gesehen") }
+                        items(recentChs) { ch ->
+                            ChannelRow(ch, favKeys.contains(keyOf(ch)), epg, onPlay, onToggleFav)
+                        }
+                    }
+                    val groups = filtered.groupBy { it.group }
+                        .entries.sortedBy { it.key.lowercase() }
+                    groups.forEach { (g, list) ->
+                        item { SectionTitle(g) }
+                        items(list.sortedBy { it.name.lowercase() }) { ch ->
+                            ChannelRow(ch, favKeys.contains(keyOf(ch)), epg, onPlay, onToggleFav)
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+fun SectionTitle(text: String) {
+    Text(text, color = Color(0xFF7AB8FF), fontSize = 18.sp,
+        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+}
+
+@Composable
+fun ChannelRow(
+    ch: Channel,
+    isFav: Boolean,
+    epg: Map<String, List<Program>>,
+    onPlay: (Channel) -> Unit,
+    onToggleFav: (Channel) -> Unit
+) {
+    val now = nowProgram(epg, ch.name)
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable { onPlay(ch) }
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(ch.name, color = Color.White, fontSize = 16.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (now != null) {
+                Text("Jetzt: ${now.title}   ${fmtRange(now)}",
+                    color = Color(0xFF9AA3AD), fontSize = 12.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(
+            if (isFav) "★" else "☆",
+            color = if (isFav) Color(0xFFFFC94D) else Color(0xFF6B7280),
+            fontSize = 20.sp,
+            modifier = Modifier.clickable { onToggleFav(ch) }.padding(8.dp)
+        )
     }
 }
